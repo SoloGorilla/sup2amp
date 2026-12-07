@@ -1,0 +1,53 @@
+{
+  "name": "sup2amp",
+  "version": "0.0.0",
+  "description": "Assess and migrate Supabase projects to AWS Amplify Gen 3. Independent project, not affiliated with Supabase or AWS.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "sup2amp": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SoloGorilla/sup2amp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/SoloGorilla/sup2amp/issues"
+  },
+  "homepage": "https://github.com/SoloGorilla/sup2amp#readme",
+  "keywords": [
+    "supabase",
+    "aws",
+    "amplify",
+    "migration",
+    "postgres",
+    "cli"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "tsx src/cli.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "commander": "^15.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

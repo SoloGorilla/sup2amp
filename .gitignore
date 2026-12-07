@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local migration state: may contain user emails, ids and database dumps. Never commit.
+.sup2amp/
+*.mapping.json
+*.dump
+*.backup
+.env
+.env.*
+!.env.example
+
+.DS_Store
+Thumbs.db
