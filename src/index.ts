@@ -1,5 +1,7 @@
 export { splitStatements } from "./sql/split.js";
 export type { Statement } from "./sql/split.js";
+export { codeOf } from "./sql/split.js";
+export { qualifiedName, unquote } from "./sql/ident.js";
 export { assessSql, hasFindingsAtOrAbove } from "./assess/assess.js";
 export type { AssessResult, Inventory, RuleSummary } from "./assess/assess.js";
 export { renderJson, renderMarkdown } from "./assess/report.js";

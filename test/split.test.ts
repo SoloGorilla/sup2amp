@@ -11,7 +11,26 @@ describe("splitStatements", () => {
   it("ignores semicolons inside strings, quoted identifiers and E-strings", () => {
     const s = splitStatements(`SELECT 'a;b', "c;d", E'e\\'f;g';SELECT 2;`);
     expect(s).toHaveLength(2);
-    expect(s[0]!.norm).toBe("select '', c;d, e''");
+    expect(s[0]!.norm).toBe(`select '', "c;d", e''`);
+  });
+
+  it("keeps the case of quoted identifiers and drops quotes from plain ones", () => {
+    const [s] = splitStatements(`CREATE TABLE "public"."User" ("Id" int, "name" text, Email text);`);
+    expect(s!.norm).toBe(`create table public."User" ("Id" int, name text, email text)`);
+  });
+
+  it("builds a code view that includes dollar bodies but not strings or comments", () => {
+    const [s] = splitStatements(
+      "CREATE FUNCTION f() RETURNS void AS $fn$\n-- reads auth.users\nBEGIN PERFORM net.http_post('auth.users'); END; $fn$ LANGUAGE plpgsql;",
+    );
+    expect(s!.norm).not.toContain("net.http_post");
+    expect(s!.code).toContain("perform net.http_post('')");
+    expect(s!.code).not.toContain("auth.users");
+  });
+
+  it("counts COPY data rows", () => {
+    const s = splitStatements("COPY public.t (a) FROM stdin;\n1\n2\n3\n\\.\nCOPY public.u (a) FROM stdin;\n\\.\n");
+    expect(s.map((x) => x.rows)).toEqual([3, 0]);
   });
 
   it("treats doubled quotes as escapes", () => {

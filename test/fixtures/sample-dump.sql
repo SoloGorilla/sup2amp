@@ -37,6 +37,8 @@ ALTER TABLE ONLY public.posts
 
 ALTER TABLE public.posts ENABLE ROW LEVEL SECURITY;
 
+COMMENT ON TABLE public.posts IS 'one row per post; user_id mirrors auth.users';
+
 CREATE POLICY "own posts" ON public.posts
     FOR ALL TO authenticated
     USING (user_id = auth.uid());

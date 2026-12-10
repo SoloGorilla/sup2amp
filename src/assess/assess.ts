@@ -1,6 +1,18 @@
 import { splitStatements } from "../sql/split.js";
 import { VERSION } from "../version.js";
-import { MANAGED_SCHEMAS, SEVERITY_ORDER, evaluate, isManagedBoilerplate, ruleDef, targetOf } from "./rules.js";
+import {
+  MANAGED_SCHEMAS,
+  SEVERITY_ORDER,
+  authTriggerFunction,
+  evaluate,
+  extensionOf,
+  grantedTables,
+  isManagedBoilerplate,
+  parseGrant,
+  ruleDef,
+  targetOf,
+} from "./rules.js";
+import { splitTopLevel, unquote } from "../sql/ident.js";
 import type { Hit, RuleDef, Severity } from "./rules.js";
 
 export interface Inventory {
@@ -16,7 +28,11 @@ export interface Inventory {
   extensions: string[];
   /** `COPY … FROM stdin` blocks, i.e. the dump carries table data. */
   copyBlocks: number;
+  /** Data rows in all COPY blocks. */
+  copyRows: number;
   inserts: number;
+  /** Rows for auth.users in the dump (COPY rows plus INSERT value lists). Count only, never the data. */
+  authUserRows: number;
 }
 
 export interface RuleSummary {
@@ -45,36 +61,30 @@ function emptyCounts(): Record<Severity, number> {
   return { blocker: 0, manual: 0, review: 0, info: 0 };
 }
 
-const GRANT_TABLE_RE = /^grant .+? on (?:table )?([a-z_][a-z0-9_$-]*(?:\.[a-z_][a-z0-9_$-]*)?) to /;
+/** Wildcard used when default privileges apply to every schema. */
+const ALL_SCHEMAS = "*";
 
 /** Remember tables (or whole schemas) that are granted to `authenticated`. */
 function recordGrant(norm: string, tables: Set<string>, schemas: Set<string>): void {
-  const isGrant = norm.startsWith("grant ");
-  const isDefault = norm.startsWith("alter default privileges ") && /\bgrant\b/.test(norm);
-  if (!isGrant && !isDefault) return;
-  const toIndex = norm.lastIndexOf(" to ");
-  if (toIndex === -1) return;
-  const roles = norm
-    .slice(toIndex + 4)
-    .split(",")
-    .map((r) => r.replace(/\bwith grant option\b/g, "").trim());
-  if (!roles.includes("authenticated")) return;
+  const grant = parseGrant(norm);
+  if (!grant || grant.on === undefined || !grant.grantees.includes("authenticated")) return;
+  if (grant.isDefault) {
+    if (/^tables\b/.test(grant.on)) schemas.add(grant.defaultSchema ?? ALL_SCHEMAS);
+    return;
+  }
+  const allIn = /^all tables in schema (.+)$/.exec(grant.on)?.[1];
+  if (allIn !== undefined) {
+    for (const schema of splitTopLevel(allIn)) schemas.add(unquote(schema));
+    return;
+  }
+  for (const table of grantedTables(grant.on)) tables.add(table);
+}
 
-  const allIn = /\bon all tables in schema ([a-z_][a-z0-9_$-]*)/.exec(norm)?.[1];
-  if (isGrant && allIn) {
-    schemas.add(allIn);
-    return;
-  }
-  if (isDefault) {
-    const schema = /\bin schema ([a-z_][a-z0-9_$-]*)/.exec(norm)?.[1];
-    if (schema && /\bon tables\b/.test(norm)) schemas.add(schema);
-    return;
-  }
-  const m = GRANT_TABLE_RE.exec(norm);
-  if (m && !/ on (?:schema|sequence|function|type|domain|all) /.test(norm)) {
-    const name = m[1]!;
-    tables.add(name.includes(".") ? name : `public.${name}`);
-  }
+/** Number of rows in an INSERT ... VALUES list (approximate: counts `), (` between tuples). */
+function insertRows(norm: string): number {
+  const at = norm.indexOf(" values ");
+  if (at === -1) return 0;
+  return 1 + (norm.slice(at).match(/\) ?, ?\(/g)?.length ?? 0);
 }
 
 export function assessSql(sql: string, source = "<input>"): AssessResult {
@@ -90,19 +100,30 @@ export function assessSql(sql: string, source = "<input>"): AssessResult {
     rlsTables: 0,
     extensions: [],
     copyBlocks: 0,
+    copyRows: 0,
     inserts: 0,
+    authUserRows: 0,
   };
   const extensions = new Set<string>();
   const hits: Hit[] = [];
   const createdTables: Array<{ key: string; line: number }> = [];
-  const grantedTables = new Set<string>();
-  const grantedSchemas = new Set<string>();
+  const tablesGranted = new Set<string>();
+  const schemasGranted = new Set<string>();
+  const authTriggerFunctions = new Set<string>();
 
   for (const stmt of statements) {
     const { norm } = stmt;
 
-    if (/^copy .+ from stdin\b/.test(norm)) inventory.copyBlocks++;
-    if (/^insert into /.test(norm)) inventory.inserts++;
+    const isAuthUsers = /^(?:copy|insert into) auth\.users\b/.test(norm);
+    if (/^copy .+ from stdin\b/.test(norm)) {
+      inventory.copyBlocks++;
+      inventory.copyRows += stmt.rows ?? 0;
+      if (isAuthUsers) inventory.authUserRows += stmt.rows ?? 0;
+    }
+    if (/^insert into /.test(norm)) {
+      inventory.inserts++;
+      if (isAuthUsers) inventory.authUserRows += insertRows(norm);
+    }
 
     if (isManagedBoilerplate(norm)) {
       inventory.managedBoilerplate++;
@@ -114,7 +135,10 @@ export function assessSql(sql: string, source = "<input>"): AssessResult {
     if (userSchema) {
       if (/^create (?:unlogged |temp(?:orary)? )?table\b/.test(norm)) {
         inventory.tables++;
-        if (target?.name) createdTables.push({ key: `${target.schema}.${target.name}`, line: stmt.line });
+        // Only public is checked: it is the schema apps normally read through the Data API.
+        if (target?.name && target.schema === "public") {
+          createdTables.push({ key: `${target.schema}.${target.name}`, line: stmt.line });
+        }
       }
       else if (/^create (?:or replace )?(?:materialized )?view\b/.test(norm)) inventory.views++;
       else if (/^create (?:or replace )?(?:function|procedure)\b/.test(norm)) inventory.functions++;
@@ -122,15 +146,23 @@ export function assessSql(sql: string, source = "<input>"): AssessResult {
     if (/^create (?:or replace )?(?:constraint )?trigger\b/.test(norm)) inventory.triggers++;
     if (/^create policy\b/.test(norm)) inventory.policies++;
     if (/\benable row level security\b/.test(norm)) inventory.rlsTables++;
-    const ext = /^create extension (?:if not exists )?([a-z0-9_$-]+)/.exec(norm)?.[1];
+    const ext = extensionOf(norm);
     if (ext) extensions.add(ext);
 
-    recordGrant(norm, grantedTables, grantedSchemas);
+    recordGrant(norm, tablesGranted, schemasGranted);
+    const triggerFunction = authTriggerFunction(norm);
+    if (triggerFunction !== undefined) authTriggerFunctions.add(triggerFunction);
     hits.push(...evaluate(stmt));
   }
+  // A function already reported through its trigger on auth.users (AUTH-TRIGGER) needs no second, weaker finding.
+  const reported = hits.filter(
+    (h) => !(h.ruleId === "AUTH-TRIGGER-FN" && h.object !== undefined && authTriggerFunctions.has(h.object)),
+  );
+  hits.length = 0;
+  hits.push(...reported);
   for (const t of createdTables) {
     const schema = t.key.slice(0, t.key.indexOf("."));
-    if (!grantedTables.has(t.key) && !grantedSchemas.has(schema)) {
+    if (!tablesGranted.has(t.key) && !schemasGranted.has(schema) && !schemasGranted.has(ALL_SCHEMAS)) {
       hits.push({ ruleId: "GRANT-MISSING", line: t.line, object: t.key });
     }
   }

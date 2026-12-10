@@ -6,6 +6,7 @@
  * a point could not be verified the rule says "review", never "supported".
  */
 
+import { ID, NAME, QNAME, nameList, qualifiedName, splitTopLevel, unquote } from "../sql/ident.js";
 import type { Statement } from "../sql/split.js";
 
 export type Severity = "blocker" | "manual" | "review" | "info";
@@ -33,6 +34,13 @@ const RULE_LIST: readonly RuleDef[] = [
     title: "Trigger on auth.users",
     advice:
       'Amplify Gen 3 does not allow triggers on auth."user". Move the logic (for example creating a profile row after sign-up) into application code or a server-side call.',
+  },
+  {
+    id: "AUTH-TRIGGER-FN",
+    severity: "review",
+    title: "Trigger function that looks like a sign-up hook on auth.users",
+    advice:
+      'The function returns trigger and reads raw_user_meta_data or raw_app_meta_data, so it is probably attached to auth.users. Dumps of only your own schema do not contain triggers on auth.users, and Amplify Gen 3 does not allow them on auth."user". Check with: select tgname, tgfoid::regproc from pg_trigger where tgrelid = \'auth.users\'::regclass and not tgisinternal;',
   },
   {
     id: "ROLE-DDL",
@@ -81,7 +89,7 @@ const RULE_LIST: readonly RuleDef[] = [
     severity: "manual",
     title: "Extension without a verified equivalent",
     advice:
-      "pg_cron, pg_net, Vault/pgsodium and pg_graphql have no verified equivalent in Amplify Gen 3. Re-implement the feature outside the database (scheduler, server code, secrets manager) or confirm availability.",
+      "pg_cron and pg_net have no verified equivalent in Amplify Gen 3. Re-implement the feature outside the database (a scheduler, server code) or confirm availability.",
   },
   {
     id: "NET-CALL",
@@ -103,6 +111,13 @@ const RULE_LIST: readonly RuleDef[] = [
     advice: "Secrets stored with Vault or pgsodium need to move to another secret store; they do not migrate with the schema.",
   },
   {
+    id: "EXT-DEFAULT",
+    severity: "info",
+    title: "Extension that Supabase installs by default",
+    advice:
+      "Supabase enables this extension in every project, so its presence alone does not mean your app uses it. It only matters if you use the GraphQL endpoint (pg_graphql) or store secrets in Vault (supabase_vault, pgsodium); Vault use in SQL is reported separately as VAULT-USE.",
+  },
+  {
     id: "EXT-VERIFY",
     severity: "review",
     title: "Extension availability not verified",
@@ -119,9 +134,9 @@ const RULE_LIST: readonly RuleDef[] = [
   {
     id: "GRANT-MISSING",
     severity: "manual",
-    title: "Table without an explicit grant to authenticated",
+    title: "Table in public without an explicit grant to authenticated",
     advice:
-      "An independent migration test found that Amplify Gen 3 needs an explicit grant on every table (for example grant select, insert, update, delete on public.<table> to authenticated); without it requests fail with permission denied. Add the grants to the migration.",
+      "An independent migration test found that Amplify Gen 3 needs an explicit grant on every table (for example grant select, insert, update, delete on public.<table> to authenticated); without it requests fail with permission denied. Add the grants to the migration. Only tables in the public schema are checked; tables in other schemas need grants only if your app reads them through the Data API.",
   },
   {
     id: "GRANT-ROLE",
@@ -166,14 +181,10 @@ export const MANAGED_SCHEMAS: ReadonlySet<string> = new Set([
   "pgbouncer",
 ]);
 
-const NO_EQUIVALENT_EXTENSIONS: ReadonlySet<string> = new Set([
-  "pg_cron",
-  "pg_net",
-  "supabase_vault",
-  "vault",
-  "pgsodium",
-  "pg_graphql",
-]);
+const NO_EQUIVALENT_EXTENSIONS: ReadonlySet<string> = new Set(["pg_cron", "pg_net"]);
+
+/** Extensions Supabase enables in new projects; reported as info unless they are actually used. */
+const SUPABASE_DEFAULT_EXTENSIONS: ReadonlySet<string> = new Set(["pg_graphql", "supabase_vault", "pgsodium", "pgjwt"]);
 
 /** Extensions that need no attention at all. */
 const IGNORED_EXTENSIONS: ReadonlySet<string> = new Set(["plpgsql", "pg_stat_statements"]);
@@ -181,11 +192,10 @@ const IGNORED_EXTENSIONS: ReadonlySet<string> = new Set(["plpgsql", "pg_stat_sta
 /** Roles that exist in Amplify Gen 3 per its documentation (plus postgres and public). */
 const KNOWN_ROLES: ReadonlySet<string> = new Set(["anon", "authenticated", "service_role", "postgres", "public"]);
 
-const NAME = "([a-z_][a-z0-9_$-]*)";
-const QNAME = `${NAME}(?:\\.${NAME})?`;
-
 export interface Target {
+  /** Schema name without quotes. */
   schema: string;
+  /** Object name without quotes. */
   name?: string;
 }
 
@@ -198,12 +208,14 @@ const qualified = (m: RegExpExecArray, a = 1): Target | undefined => {
   const first = m[a];
   if (!first) return undefined;
   const second = m[a + 1];
-  return second ? { schema: first, name: second } : { schema: "public", name: first };
+  return second ? { schema: unquote(first), name: unquote(second) } : { schema: "public", name: unquote(first) };
 };
 
+const schemaOnly = (m: RegExpExecArray): Target => ({ schema: unquote(m[1]!) });
+
 const TARGET_PATTERNS: readonly TargetPattern[] = [
-  { re: new RegExp(`^create schema (?:if not exists )?${NAME}`), pick: (m) => ({ schema: m[1]! }) },
-  { re: new RegExp(`^comment on schema ${NAME}`), pick: (m) => ({ schema: m[1]! }) },
+  { re: new RegExp(`^create schema (?:if not exists )?${NAME}`), pick: schemaOnly },
+  { re: new RegExp(`^comment on schema ${NAME}`), pick: schemaOnly },
   {
     re: new RegExp(
       `^(?:create (?:or replace )?(?:unlogged |temp(?:orary)? |recursive |materialized )?(?:table|view|function|procedure|type|sequence|domain|aggregate)|alter (?:table|view|materialized view|function|procedure|type|sequence|domain)|drop (?:table|view|materialized view|function|procedure|type|sequence|domain))(?: if (?:not )?exists)?(?: only)? ${QNAME}`,
@@ -218,13 +230,13 @@ const TARGET_PATTERNS: readonly TargetPattern[] = [
     re: new RegExp(`^create (?:unique )?index(?: concurrently)?(?: if not exists)?(?: ${NAME})? on(?: only)? ${QNAME}`),
     pick: (m) => qualified(m, 2),
   },
-  { re: new RegExp(`^(?:grant|revoke) .+? on all (?:tables|sequences|functions) in schema ${NAME}`), pick: (m) => ({ schema: m[1]! }) },
-  { re: new RegExp(`^(?:grant|revoke) .+? on schema ${NAME}`), pick: (m) => ({ schema: m[1]! }) },
+  { re: new RegExp(`^(?:grant|revoke) .+? on all (?:tables|sequences|functions) in schema ${NAME}`), pick: schemaOnly },
+  { re: new RegExp(`^(?:grant|revoke) .+? on schema ${NAME}`), pick: schemaOnly },
   {
     re: new RegExp(`^(?:grant|revoke) .+? on (?:table |sequence |function |type |domain )?${QNAME}`),
     pick: (m) => qualified(m),
   },
-  { re: new RegExp(`^alter default privileges .*?in schema ${NAME}`), pick: (m) => ({ schema: m[1]! }) },
+  { re: new RegExp(`^alter default privileges .*?in schema ${NAME}`), pick: schemaOnly },
 ];
 
 /** Schema (and object) that a DDL statement is about, or undefined when it can't be told. */
@@ -245,16 +257,105 @@ export function isManagedBoilerplate(norm: string): boolean {
   return t !== undefined && MANAGED_SCHEMAS.has(t.schema);
 }
 
-const OBJECT_RE = /^(?:create (?:or replace )?(?:unlogged )?table(?: if not exists)?|alter table(?: if exists)?(?: only)?) ([a-z_][a-z0-9_$.-]*)/;
+const EXTENSION_RE = new RegExp(`^create extension (?:if not exists )?${NAME}`);
+
+/** Extension name (without quotes) of a CREATE EXTENSION statement. */
+export function extensionOf(norm: string): string | undefined {
+  const m = EXTENSION_RE.exec(norm);
+  return m ? unquote(m[1]!) : undefined;
+}
+
+export interface Grant {
+  /** Text between ON and TO, such as `table public.a, public.b`; undefined for role membership grants. */
+  on?: string;
+  /** Grantee roles, without quotes. */
+  grantees: string[];
+  /** True for ALTER DEFAULT PRIVILEGES ... GRANT. */
+  isDefault: boolean;
+  /** Schema of `alter default privileges ... in schema x`, without quotes. */
+  defaultSchema?: string;
+}
+
+const DEFAULT_SCHEMA_RE = new RegExp(`\\bin schema ${NAME}`);
+
+/** Parse a GRANT or ALTER DEFAULT PRIVILEGES ... GRANT statement. */
+export function parseGrant(norm: string): Grant | undefined {
+  let rest = norm;
+  let isDefault = false;
+  let defaultSchema: string | undefined;
+  if (rest.startsWith("alter default privileges ")) {
+    const at = rest.indexOf(" grant ");
+    if (at === -1) return undefined;
+    const schema = DEFAULT_SCHEMA_RE.exec(rest.slice(0, at))?.[1];
+    if (schema !== undefined) defaultSchema = unquote(schema);
+    rest = rest.slice(at + 1);
+    isDefault = true;
+  }
+  if (!rest.startsWith("grant ")) return undefined;
+  const toAt = rest.lastIndexOf(" to ");
+  if (toAt === -1) return undefined;
+  const head = rest.slice("grant ".length, toAt);
+  const onAt = head.indexOf(" on ");
+  const grantees = splitTopLevel(rest.slice(toAt + 4).replace(/ granted by .*$/, "").replace(/ with .*$/, ""))
+    .map((r) => unquote(r.replace(/^group /, "")))
+    .filter((r) => r.length > 0);
+  const grant: Grant = { grantees, isDefault };
+  if (onAt !== -1) grant.on = head.slice(onAt + 4).trim();
+  if (defaultSchema !== undefined) grant.defaultSchema = defaultSchema;
+  return grant;
+}
+
+const NOT_TABLES =
+  /^(?:schema|sequence|function|procedure|routine|type|domain|database|tablespace|language|large object|foreign data wrapper|foreign server|parameter|all (?:sequences|functions|procedures|routines)) /;
+
+/** Tables named in the ON part of a grant (qualified, without quotes); empty for other object kinds. */
+export function grantedTables(on: string): string[] {
+  if (NOT_TABLES.test(on) || on.startsWith("all tables ")) return [];
+  return nameList(on.replace(/^table /, ""));
+}
+
+const OBJECT_RE = new RegExp(
+  `^(?:create (?:or replace )?(?:unlogged )?table(?: if not exists)?|alter table(?: if exists)?(?: only)?) ${QNAME}`,
+);
 
 function tableName(norm: string): string | undefined {
-  return OBJECT_RE.exec(norm)?.[1];
+  const m = OBJECT_RE.exec(norm);
+  return m ? qualifiedName(m[1]!, m[2]) : undefined;
+}
+
+const TRIGGER_NAME_RE = new RegExp(`^create (?:or replace )?(?:constraint )?trigger ${NAME}`);
+const TRIGGER_FUNCTION_RE = new RegExp(`\\bexecute (?:function|procedure) ${QNAME}`);
+
+/** Function run by a `create trigger ... on auth.users` statement, qualified and without quotes. */
+export function authTriggerFunction(norm: string): string | undefined {
+  if (!/^create (?:or replace )?(?:constraint )?trigger /.test(norm) || !/\bon auth\.users?\b/.test(norm)) return undefined;
+  const m = TRIGGER_FUNCTION_RE.exec(norm);
+  return m ? qualifiedName(m[1]!, m[2]) : undefined;
+}
+const ROLE_RE = new RegExp(`^create (?:role|group|user(?! mapping\\b)) ${NAME}`);
+const POLICY_TABLE_RE = new RegExp(`^create policy ${ID} on ${QNAME}`);
+const REALTIME_ALTER_RE = /^alter publication supabase_realtime (?:add|set) (.+)$/;
+const REALTIME_CREATE_RE = /^create publication supabase_realtime for (.+?)(?: with \(.*\))?$/;
+
+/** Tables (or `schema.*`) listed in a publication's table list. */
+function publicationObjects(list: string): string[] {
+  if (/^all tables\b/.test(list)) return ["all tables"];
+  const out: string[] = [];
+  for (const part of splitTopLevel(list)) {
+    const item = part.replace(/^table /, "");
+    const inSchema = new RegExp(`^tables in schema ${NAME}`).exec(item);
+    if (inSchema) {
+      out.push(`${unquote(inSchema[1]!)}.*`);
+      continue;
+    }
+    out.push(...nameList(item));
+  }
+  return out;
 }
 
 /** Evaluate one (non-boilerplate) statement against all rules. */
 export function evaluate(stmt: Statement): Hit[] {
-  const { norm, line } = stmt;
-  const low = stmt.text.toLowerCase().replace(/\s+/g, " ").replace(/"/g, "");
+  const { norm, code, line } = stmt;
   const hits: Hit[] = [];
   const add = (ruleId: string, object?: string): void => {
     hits.push(object === undefined ? { ruleId, line } : { ruleId, line, object });
@@ -262,68 +363,78 @@ export function evaluate(stmt: Statement): Hit[] {
 
   const isTriggerDdl = /^create (?:or replace )?(?:constraint )?trigger /.test(norm);
   const isPolicyDdl = /^create policy /.test(norm);
+  const isData = /^(?:insert into|copy) /.test(norm);
 
   // --- auth ---------------------------------------------------------------
   if (isTriggerDdl && /\bon auth\.users?\b/.test(norm)) {
-    add("AUTH-TRIGGER", /^create (?:or replace )?(?:constraint )?trigger ([a-z_][a-z0-9_$-]*)/.exec(norm)?.[1]);
+    const name = TRIGGER_NAME_RE.exec(norm)?.[1];
+    add("AUTH-TRIGGER", name === undefined ? undefined : unquote(name));
   } else if (/\breferences auth\.users?\b/.test(norm)) {
     add("AUTH-FK", tableName(norm));
-  } else if (/\bauth\.users?\b/.test(low) && !/^(?:insert into|copy) /.test(norm)) {
+  } else if (/\bauth\.users?\b/.test(code) && !isData) {
     add("AUTH-REF");
   }
-  if (/^(?:insert into|copy) auth\.(?:users|identities)\b/.test(norm)) {
-    add("AUTH-DATA", /^(?:insert into|copy) (auth\.[a-z_]+)/.exec(norm)?.[1]);
+  if (
+    /^create (?:or replace )?function /.test(norm) &&
+    /\breturns trigger\b/.test(norm) &&
+    /\braw_(?:user|app)_meta_data\b/.test(code)
+  ) {
+    const fn = targetOf(norm);
+    add("AUTH-TRIGGER-FN", fn?.name === undefined ? undefined : `${fn.schema}.${fn.name}`);
   }
+  const authData = /^(?:insert into|copy) auth\.(users|identities)\b/.exec(norm);
+  if (authData) add("AUTH-DATA", `auth.${authData[1]}`);
 
   // --- roles --------------------------------------------------------------
-  if (/^create (?:role|user|group) /.test(norm)) {
-    add("ROLE-DDL", /^create (?:role|user|group) ([a-z_][a-z0-9_$-]*)/.exec(norm)?.[1]);
-  }
+  const role = ROLE_RE.exec(norm)?.[1];
+  if (role !== undefined) add("ROLE-DDL", unquote(role));
 
   // --- extensions ---------------------------------------------------------
-  const ext = /^create extension (?:if not exists )?([a-z0-9_$-]+)/.exec(norm)?.[1];
+  const ext = extensionOf(norm);
   if (ext && !IGNORED_EXTENSIONS.has(ext)) {
-    add(NO_EQUIVALENT_EXTENSIONS.has(ext) ? "EXT-NO-EQUIVALENT" : "EXT-VERIFY", ext);
+    const ruleId = NO_EQUIVALENT_EXTENSIONS.has(ext)
+      ? "EXT-NO-EQUIVALENT"
+      : SUPABASE_DEFAULT_EXTENSIONS.has(ext)
+        ? "EXT-DEFAULT"
+        : "EXT-VERIFY";
+    add(ruleId, ext);
   }
 
   // --- features that depend on Supabase services --------------------------
-  if (/\bstorage\.(?:buckets|objects|foldername|filename|extension|search)\b/.test(low)) {
+  if (/\bstorage\.(?:buckets|objects|foldername|filename|extension|search)\b/.test(code)) {
     add("STORAGE", isPolicyDdl ? "storage policy" : undefined);
   }
-  const realtimeTable = /^alter publication supabase_realtime (?:add|set|drop) table (?:only )?([a-z_][a-z0-9_$.-]*)/.exec(norm)?.[1];
-  if (realtimeTable || /\brealtime\.(?:subscription|messages|broadcast_changes|send|topic)\b/.test(low)) {
-    add("REALTIME", realtimeTable);
+  const realtimeList = REALTIME_ALTER_RE.exec(norm)?.[1] ?? REALTIME_CREATE_RE.exec(norm)?.[1];
+  const realtimeObjects = realtimeList === undefined ? [] : publicationObjects(realtimeList);
+  for (const object of realtimeObjects) add("REALTIME", object);
+  if (realtimeObjects.length === 0 && /\brealtime\.(?:subscription|messages|broadcast_changes|send|topic)\b/.test(code)) {
+    add("REALTIME");
   }
-  if (/\bnet\.http_[a-z_]+\b/.test(low) || /\bsupabase_functions\.http_request\b/.test(low)) add("NET-CALL");
-  if (/\bcron\.(?:schedule|schedule_in_database|unschedule|alter_job)\b/.test(low)) add("CRON-JOB");
-  if (/\bvault\.(?:secrets|decrypted_secrets|create_secret|update_secret)\b/.test(low) || /\bpgsodium\.[a-z_]+/.test(low)) {
+  if (/\bnet\.http_[a-z_]+\b/.test(code) || /\bsupabase_functions\.http_request\b/.test(code)) add("NET-CALL");
+  if (/\bcron\.(?:schedule|schedule_in_database|unschedule|alter_job)\b/.test(code)) add("CRON-JOB");
+  if (/\bvault\.(?:secrets|decrypted_secrets|create_secret|update_secret)\b/.test(code) || /\bpgsodium\.[a-z_]+/.test(code)) {
     add("VAULT-USE");
   }
 
   // --- RLS ----------------------------------------------------------------
-  if (/\benable row level security\b/.test(norm) || /\bforce row level security\b/.test(norm)) {
+  if (/\b(?:enable|force) row level security\b/.test(norm)) {
     add("RLS", tableName(norm));
   }
   if (isPolicyDdl) {
-    add("RLS", /^create policy .+? on ([a-z_][a-z0-9_$.-]*)/.exec(norm)?.[1]);
-    if (/\bauth\.(?:jwt|role|email)\(\)/.test(low) || /request\.jwt\.claims?/.test(low)) {
-      add("POLICY-CLAIMS", /^create policy .+? on ([a-z_][a-z0-9_$.-]*)/.exec(norm)?.[1]);
+    const m = POLICY_TABLE_RE.exec(norm);
+    const table = m ? qualifiedName(m[1]!, m[2]) : undefined;
+    add("RLS", table);
+    // Claims are usually read as current_setting('request.jwt.claims'), i.e. inside a string.
+    if (/\bauth\.(?:jwt|role|email)\(\)/.test(code) || /request\.jwt\.claims?\b/i.test(stmt.text)) {
+      add("POLICY-CLAIMS", table);
     }
   }
 
   // --- grants -------------------------------------------------------------
-  if (/^(?:grant|alter default privileges) /.test(norm)) {
-    const toIndex = norm.lastIndexOf(" to ");
-    if (toIndex !== -1) {
-      const roles = norm
-        .slice(toIndex + 4)
-        .replace(/\bwith grant option\b/g, "")
-        .split(",")
-        .map((r) => r.trim().replace(/^group /, ""))
-        .filter((r) => r.length > 0);
-      for (const role of roles) {
-        if (!KNOWN_ROLES.has(role)) add("GRANT-ROLE", role);
-      }
+  const grant = parseGrant(norm);
+  if (grant) {
+    for (const grantee of grant.grantees) {
+      if (!KNOWN_ROLES.has(grantee)) add("GRANT-ROLE", grantee);
     }
   }
 

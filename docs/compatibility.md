@@ -30,13 +30,15 @@ Independent:
 | `AUTH-FK`, `AUTH-REF`, `AUTH-DATA` | Users live in `auth."user"` with text ids; tables may reference `auth."user"(id)`; users can only be created or changed through the Amplify CLI or the server-admin API | Documented |
 | `AUTH-FK` | User ids are `text`, so `uuid` user id columns have to become `text` in the migrated schema | Documented (id type), Reported (schema change needed) |
 | `AUTH-DATA` | Existing passwords cannot be migrated | Documented |
-| `AUTH-TRIGGER` | There is no trigger support on `auth."user"`; the hands-on test got `permission denied for table user` | Documented, confirmed by the hands-on test |
+| `AUTH-TRIGGER`, `AUTH-TRIGGER-FN` | There is no trigger support on `auth."user"`; the hands-on test got `permission denied for table user` | Documented, confirmed by the hands-on test |
+| `AUTH-TRIGGER-FN` | Supabase sign-up hooks read `new.raw_user_meta_data`; a dump of only `public` contains the function but not the trigger on `auth.users` | Inferred from how pg_dump limits a dump to the chosen schemas |
 | `ROLE-DDL` | `CREATE ROLE` is not allowed; the roles are `anon`, `authenticated`, `service_role` | Documented |
-| `GRANT-MISSING` | Every table needs an explicit `grant ... to authenticated`; otherwise `permission denied` | Reported |
+| `GRANT-MISSING` | Every table needs an explicit `grant ... to authenticated`; otherwise `permission denied`. Only `public` is checked, because it is the schema apps normally read through the Data API | Reported |
 | `GRANT-ROLE` | Only the built-in roles exist; grants to other Supabase roles are meaningless | Inferred from the role list |
 | `STORAGE` | S3 is offered as an integration; no equivalent of the Supabase Storage API, buckets or storage policies was found | Documented (S3 integration), Unverified (the rest) |
 | `REALTIME` | No Realtime equivalent found | Unverified |
 | `EXT-NO-EQUIVALENT`, `NET-CALL`, `CRON-JOB`, `VAULT-USE` | No `pg_cron`, `pg_net`, Vault or `pgsodium` equivalent found. Scheduled work is described as running outside the database (for example Lambda with a scheduler) | Documented (scheduling), Unverified (extensions) |
+| `EXT-DEFAULT` | `pg_graphql` and `supabase_vault` (in older projects also `pgsodium`, `pgjwt`) are enabled in every Supabase project, so they appear in dumps whether or not the app uses them | From Supabase project defaults; check with `select extname from pg_extension` |
 | `EXT-VERIFY` | Only some extensions (such as pgvector and PostGIS) are named; the full list was not found | Unverified |
 | `POLICY-CLAIMS` | `auth.uid()` works in RLS policies; the shape of the token for `auth.jwt()`, `auth.role()`, `auth.email()` is not documented | Reported (uid), Unverified (others) |
 | `RLS` | RLS policies were copied unchanged in the hands-on test | Reported |

@@ -29,6 +29,12 @@ node dist/cli.js assess schema.sql --fail-on blocker   # exit code 2 when a bloc
 cat schema.sql | node dist/cli.js assess -          # read from stdin
 ```
 
+A dump of only `public` does not contain triggers on `auth.users`, the most common blocker. `assess` flags trigger functions that look like sign-up hooks (`AUTH-TRIGGER-FN`), but the reliable check is to run this in the SQL editor of the source project:
+
+```sql
+select tgname, tgfoid::regproc from pg_trigger where tgrelid = 'auth.users'::regclass and not tgisinternal;
+```
+
 During development you can skip the build: `npm run dev -- assess schema.sql`.
 
 ## What `assess` looks at
@@ -49,21 +55,23 @@ During development you can skip the build: `npm run dev -- assess schema.sql`.
 | `AUTH-FK` | manual | foreign key to `auth.users` (uuid vs text ids, table name) |
 | `AUTH-REF` | manual | views, functions, policies that read `auth.users` |
 | `AUTH-DATA` | manual | user rows in the dump (passwords cannot be migrated) |
-| `GRANT-MISSING` | manual | table with no grant to `authenticated` |
+| `GRANT-MISSING` | manual | table in `public` with no grant to `authenticated` |
 | `STORAGE` | manual | `storage.buckets` / `storage.objects` and storage policies |
 | `REALTIME` | manual | `supabase_realtime` publication, `realtime.*` |
-| `EXT-NO-EQUIVALENT` | manual | `pg_cron`, `pg_net`, Vault/`pgsodium`, `pg_graphql` |
+| `EXT-NO-EQUIVALENT` | manual | `pg_cron`, `pg_net` |
 | `NET-CALL` | manual | `net.http_*` calls inside functions |
 | `CRON-JOB` | manual | `cron.schedule(...)` |
 | `VAULT-USE` | manual | `vault.*` / `pgsodium.*` usage |
+| `AUTH-TRIGGER-FN` | review | trigger function reading `raw_user_meta_data` (probably a sign-up hook on `auth.users`) |
 | `EXT-VERIFY` | review | any other extension (availability not verified) |
 | `POLICY-CLAIMS` | review | policies reading `auth.jwt()`, `auth.role()`, `auth.email()` |
 | `GRANT-ROLE` | review | grants to Supabase-internal roles |
+| `EXT-DEFAULT` | info | `pg_graphql`, `supabase_vault`, `pgsodium`, `pgjwt`: enabled by Supabase by default |
 | `RLS` | info | RLS and policies (expected to carry over) |
 
 The report also lists what SQL cannot tell you: Edge Functions, Storage objects, Auth configuration, secrets and client code. See [docs/compatibility.md](docs/compatibility.md) for the facts behind each rule and which of them are verified.
 
-Reports contain object names and line numbers only. They never include statement text or row data.
+Reports contain object names, counts and line numbers only. They never include statement text or row data. Names inside string literals and comments are ignored, and quoted names keep their case (`"User"` and `user` are different tables, as in PostgreSQL).
 
 ## Principles
 

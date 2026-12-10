@@ -46,7 +46,12 @@ export function renderMarkdown(result: AssessResult, generatedAt: string): strin
   out.push(`- Tables: ${inv.tables}, views: ${inv.views}, functions: ${inv.functions}`);
   out.push(`- Triggers: ${inv.triggers}, RLS policies: ${inv.policies}, tables with RLS enabled: ${inv.rlsTables}`);
   out.push(`- Extensions: ${inv.extensions.length > 0 ? list(inv.extensions) : "none"}`);
-  out.push(`- Data: ${inv.copyBlocks} COPY block(s), ${inv.inserts} INSERT statement(s)`);
+  out.push(`- Data: ${inv.copyBlocks} COPY block(s) with ${inv.copyRows} row(s), ${inv.inserts} INSERT statement(s)`);
+  if (inv.authUserRows > 0) {
+    out.push(
+      `- Users in auth.users: ${inv.authUserRows}. Each one has to be recreated in Amplify, and users who sign in with a password will need to set a new one.`,
+    );
+  }
   if (inv.managedBoilerplate > 0) {
     out.push(
       `- ${inv.managedBoilerplate} statement(s) in Supabase-managed schemas (auth, storage, realtime, …) were counted but not judged. For a cleaner report, dump only your own schema (for example \`--schema public\`).`,
